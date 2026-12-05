@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { Agent } from 'node:https';
 import { Counter, broadcastDate, donationRow, getBroadcast, soopStartForBroadcast } from './collector.mjs';
+import { ChatSession } from './chat-session.mjs';
 
 const streamerId = process.env.SOOP_STREAMER_ID?.trim();
 const apiUrl = process.env.SUPABASE_URL?.replace(/\/$/, '');
@@ -12,15 +12,22 @@ if (!streamerId || !apiUrl || !apiKey || !bridgeToken) {
 }
 const { SoopClient, SoopChatEvent } = await import('soop-extension');
 const client = new SoopClient();
+// Bound both the live-status poll and the dependency's second request during
+// connect(), so one hung HTTP request cannot permanently hold the polling lock.
+client.fetch = (url, options = {}) => fetch(url, {
+  ...options,
+  headers: { 'User-Agent': client.options.userAgent, ...options.headers },
+  signal: options.signal ?? AbortSignal.timeout(10_000),
+});
 const counter = new Counter();
 let active = null;
 let stopping = false;
 let polling = false;
 let flushing = false;
 let outbox = [];
-let currentConnection = null;
-let connectionStartedAt = 0;
-let reconnectTimer = null;
+let firstObservation = true;
+let lastChatSaveAt = null;
+let lastDonationSaveAt = null;
 const recordBroadcastTimes = process.env.SOOP_RECORD_BROADCAST_TIMES === 'true';
 const captureDonations = process.env.SOOP_DONATION_CAPTURE_ENABLED === 'true';
 const pendingDetections = new Map();
@@ -32,6 +39,11 @@ let savingDonations = false;
 const donationGaps = new Map();
 const reportedDonationGaps = new Set();
 let reportingDonationGaps = false;
+const chat = new ChatSession({ client, events: SoopChatEvent, streamerId,
+  onChat: (event, bno) => { if (active?.bno === bno) counter.add(event, bno); },
+  onDonation: receiveDonation,
+  onGap: queueDonationGap,
+});
 
 function kstTime(when) {
   return new Intl.DateTimeFormat('sv-SE', {
@@ -86,6 +98,9 @@ async function resolveSoopStart() {
       if (entry.broadcast_no === target.bno) entry.broadcast_date = target.date;
     }
     console.log(`SOOP broadcast started: ${target.bno}, ${kstTime(new Date(startedAt))} KST`);
+    if (target.afterStartup && new Date(target.detectedAt) - new Date(startedAt) > 60_000) {
+      queueDonationGap(target.bno, '방송 도중 수집기가 시작되었습니다. 시작 전 채팅·후원 누락 구간을 확인해 주세요.');
+    }
     if (recordBroadcastTimes) {
       pendingDetections.set(target.bno, { detectedAt: target.detectedAt, startedAt });
       void saveDetections();
@@ -96,14 +111,6 @@ async function resolveSoopStart() {
       target.startWarningLogged = true;
     }
   } finally { resolvingStart = false; }
-}
-
-function reconnectSoon(connection) {
-  if (stopping || currentConnection !== connection || reconnectTimer) return;
-  reconnectTimer = setTimeout(() => {
-    reconnectTimer = null;
-    void poll();
-  }, 1000);
 }
 
 async function rpc(name, data) {
@@ -186,6 +193,7 @@ async function flushDonations() {
         queueDonationGap(entry.broadcast_no, '후원 저장 RPC에서 해당 이벤트가 반영되지 않았습니다.');
       }
       console.log(`donation ${result.duplicate_request ? 'already saved' : 'saved'}: ${entry.broadcast_no}, ${entry.event.donation_type}, ${entry.event.amount} units, review ${result.needs_review ?? 0}`);
+      lastDonationSaveAt = new Date().toISOString();
       donationOutbox.shift();
     }
   } catch (error) {
@@ -211,6 +219,7 @@ async function flush() {
       const saved = await rpc('soop_chat_add_batch', { p_token: bridgeToken, p_batch_id: batch.batch_id, p_broadcast_no: batch.broadcast_no, p_broadcast_date: batch.broadcast_date, p_rows: batch.rows });
       if (saved !== true && saved !== false) throw new Error('soop_chat_add_batch returned an unexpected result');
       console.log(`chat batch ${saved ? 'saved' : 'already saved'}: ${batch.broadcast_no}, ${batch.rows.length} users, ${batch.rows.reduce((sum, row) => sum + row.count, 0)} messages`);
+      lastChatSaveAt = new Date().toISOString();
       outbox.shift();
     }
   } catch (error) {
@@ -223,81 +232,55 @@ async function poll() {
   polling = true;
   try {
     const info = await client.live.detail(streamerId);
+    if (stopping) return;
     const bno = getBroadcast(info?.CHANNEL);
     const observedAt = new Date();
+    const afterStartup = firstObservation;
+    firstObservation = false;
     if (!bno) {
       if (active) {
+        chat.stop();
         await flush();
         await flushDonations();
         console.log(`broadcast ended: ${active.bno}`);
         active = null;
-        await currentConnection?.disconnect().catch(() => {});
-        currentConnection = null;
       }
       return;
     }
     if (!active || active.bno !== bno) {
+      chat.stop();
       if (active) {
         await flush();
         await flushDonations();
       }
       const detectedAt = observedAt;
-      active = { bno, date: broadcastDate(detectedAt), detectedAt: detectedAt.toISOString(), startedAt: null };
+      active = { bno, date: broadcastDate(detectedAt), detectedAt: detectedAt.toISOString(), startedAt: null, afterStartup };
       if (recordBroadcastTimes) pendingDetections.set(bno, { detectedAt: active.detectedAt, startedAt: null });
-      await currentConnection?.disconnect().catch(() => {});
-      currentConnection = null;
       console.log(`broadcast detected: ${bno}, ${kstTime(detectedAt)} KST (collector detection time)`);
       void saveDetections();
     }
     void resolveSoopStart();
-    const wsState = currentConnection?.ws?.readyState;
-    if (wsState === 1 || (wsState === 0 && Date.now() - connectionStartedAt < 30000)) return;
-    await currentConnection?.disconnect().catch(() => {});
-    const connection = client.chat({ streamerId });
-    currentConnection = connection;
-    connectionStartedAt = Date.now();
-    connection.createAgent = () => new Agent({ rejectUnauthorized: true });
-    const thisBno = bno;
-    const receive = event => {
-      if (active?.bno !== thisBno) return;
-      counter.add(event, thisBno); // identical and consecutive messages are counted
-    };
-    connection.on(SoopChatEvent.CHAT, receive);
-    connection.on(SoopChatEvent.EMOTICON, receive);
-    // SOOP has no stable donation ID in these packets. Flag events received
-    // just after a new connection for review rather than guessing duplicates.
-    let replayRiskUntil = Number.POSITIVE_INFINITY;
-    connection.on(SoopChatEvent.TEXT_DONATION, event => receiveDonation(event, 'balloon', thisBno, Date.now() < replayRiskUntil));
-    connection.on(SoopChatEvent.VIDEO_DONATION, event => receiveDonation(event, 'video', thisBno, Date.now() < replayRiskUntil));
-    connection.on(SoopChatEvent.AD_BALLOON_DONATION, event => receiveDonation(event, 'adballoon', thisBno, Date.now() < replayRiskUntil));
-    connection.on(SoopChatEvent.CONNECT, () => {
-      replayRiskUntil = Date.now() + 30_000;
-      console.log(`chat connected: ${thisBno}`);
-    });
-    connection.on(SoopChatEvent.DISCONNECT, () => {
-      console.log(`chat disconnected: ${thisBno}`);
-      if (active?.bno === thisBno) queueDonationGap(thisBno, '방송 중 SOOP 채팅 연결이 끊겼습니다. 누락 가능 구간을 확인해 주세요.');
-      reconnectSoon(connection);
-    });
-    await connection.connect();
-    connection.ws?.on('close', (code, reason) => {
-      console.log(`socket closed: ${thisBno}, code ${code}${reason?.length ? `, reason ${reason.toString().slice(0, 100)}` : ''}`);
-      if (active?.bno === thisBno) queueDonationGap(thisBno, '방송 중 SOOP 채팅 소켓이 닫혔습니다. 누락 가능 구간을 확인해 주세요.');
-      reconnectSoon(connection);
-    });
-    connection.ws?.on('error', error => {
-      console.error('socket:', error.message);
-      if (active?.bno === thisBno) queueDonationGap(thisBno, '방송 중 SOOP 채팅 소켓 오류가 발생했습니다.');
-    });
+    if (!stopping) await chat.ensure(bno);
   } catch (error) { console.error('SOOP poll/connect:', error.message); }
   finally { polling = false; }
 }
 
-setInterval(() => { void poll(); }, 15000);
-setInterval(() => { void flush(); }, 5000);
-setInterval(() => { void flushDonations(); }, 5000);
-setInterval(() => { void reportDonationGaps(); }, 15000);
-setInterval(() => { void saveDetections(); }, 15000);
+const timers = [
+  setInterval(() => { void poll(); }, 15000),
+  setInterval(() => { void flush(); }, 5000),
+  setInterval(() => { void flushDonations(); }, 5000),
+  setInterval(() => { void reportDonationGaps(); }, 15000),
+  setInterval(() => { void saveDetections(); }, 15000),
+  setInterval(() => {
+    chat.check();
+    if (active && !chat.current && Date.now() >= chat.retryAt) void poll();
+  }, 1000),
+  setInterval(() => console.log('collector health:', JSON.stringify({
+    broadcast: active?.bno ?? null, connection: active ? chat.snapshot() : { state: 'offline' },
+    pendingChatBatches: outbox.length, pendingDonations: donationPending.length + donationOutbox.length,
+    lastChatSaveAt, lastDonationSaveAt,
+  })), 60000),
+];
 // This helper is private to the database. Each public collection RPC validates
 // the bridge token itself; calling the helper directly prevents startup when
 // its EXECUTE permission is correctly restricted.
@@ -305,9 +288,16 @@ console.log('collector starting; bridge token is validated by each collection RP
 await poll();
 console.log('collector ready');
 for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, async () => {
+  if (stopping) return;
   stopping = true;
-  await flush();
-  await flushDonations();
-  await reportDonationGaps();
+  timers.forEach(clearInterval);
+  chat.stop();
+  const deadline = Date.now() + 20_000;
+  do {
+    await Promise.all([flush(), flushDonations(), reportDonationGaps(), saveDetections()]);
+    if (!flushing && !savingDonations && !reportingDonationGaps && !savingDetections
+      && !outbox.length && !donationOutbox.length && !donationPending.length && !donationGaps.size) break;
+    await new Promise(resolve => setTimeout(resolve, 100));
+  } while (Date.now() < deadline);
   process.exit(outbox.length || donationOutbox.length || donationPending.length || donationGaps.size ? 1 : 0);
 });
