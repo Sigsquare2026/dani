@@ -298,9 +298,10 @@ setInterval(() => { void flush(); }, 5000);
 setInterval(() => { void flushDonations(); }, 5000);
 setInterval(() => { void reportDonationGaps(); }, 15000);
 setInterval(() => { void saveDetections(); }, 15000);
-const tokenValid = await rpc('songpyeon_bridge_token_ok', { p_token: bridgeToken });
-if (tokenValid !== true) throw new Error('SOOP bridge token verification failed');
-console.log('Readdy RPC and bridge token verified');
+// This helper is private to the database. Each public collection RPC validates
+// the bridge token itself; calling the helper directly prevents startup when
+// its EXECUTE permission is correctly restricted.
+console.log('collector starting; bridge token is validated by each collection RPC');
 await poll();
 console.log('collector ready');
 for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, async () => {
