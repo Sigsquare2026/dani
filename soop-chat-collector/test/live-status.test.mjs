@@ -39,3 +39,11 @@ test('login is optional, rate limited after failure, and re-login is throttled',
   assert.equal(calls, 3);
   assert.equal(logs.some(m => m.includes('secret-pw')), false);
 });
+
+test('soopSignIn returns the cookie shape and reports RESULT on failure without the password', async () => {
+  const ok = async () => new Response('{"RESULT":1}', { headers: { 'set-cookie': 'AuthTicket=abc; path=/, _au=u1; path=/, isBbs=1; path=/' } });
+  const { soopSignIn } = await import('../src/soop-login.mjs');
+  assert.deepEqual(await soopSignIn(ok, 'bot', 'pw'), { AuthTicket: 'abc', _au: 'u1', isBbs: 1 });
+  const bad = async () => Response.json({ RESULT: -3, MSG: 'x' });
+  await assert.rejects(soopSignIn(bad, 'bot', 'secret-pw'), err => /RESULT -3/.test(err.message) && !err.message.includes('secret-pw'));
+});
