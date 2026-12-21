@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
-import { Counter, broadcastDate, donationRow, getBroadcast, soopStartForBroadcast } from './collector.mjs';
+import { Counter, broadcastDate, donationRow, liveStatus, soopStartForBroadcast, stationBroadcast } from './collector.mjs';
 import { ChatSession } from './chat-session.mjs';
+import { SoopLogin } from './soop-login.mjs';
 
 const streamerId = process.env.SOOP_STREAMER_ID?.trim();
 const apiUrl = process.env.SUPABASE_URL?.replace(/\/$/, '');
@@ -19,6 +20,20 @@ client.fetch = (url, options = {}) => fetch(url, {
   headers: { 'User-Agent': client.options.userAgent, ...options.headers },
   signal: options.signal ?? AbortSignal.timeout(10_000),
 });
+const login = new SoopLogin({
+  signIn: (id, password) => client.auth.signIn(id, password),
+  userId: process.env.SOOP_LOGIN_ID, password: process.env.SOOP_LOGIN_PASSWORD,
+});
+// Every live-status lookup (our poll and soop-extension's connect()) uses the
+// collector account's cookie when one is configured.
+const rawLiveDetail = client.live.detail.bind(client.live);
+client.live.detail = (id, cookie = login.cookie, ...rest) => rawLiveDetail(id, cookie, ...rest);
+// Polls in a row that did not show the active broadcast. A single bad answer
+// (19+ switch, API hiccup) must not end a broadcast whose chat is still alive.
+let offlineStreak = 0;
+const OFFLINE_CONFIRMED_POLLS = 2;   // station API also says offline: ~30s
+const OFFLINE_UNCONFIRMED_POLLS = 8; // station unreachable and chat silent: ~2min
+const restrictedLogged = new Set();
 const counter = new Counter();
 let active = null;
 let stopping = false;
@@ -43,6 +58,7 @@ const chat = new ChatSession({ client, events: SoopChatEvent, streamerId,
   onChat: (event, bno) => { if (active?.bno === bno) counter.add(event, bno); },
   onDonation: receiveDonation,
   onGap: queueDonationGap,
+  getCookie: () => login.cookie,
 });
 
 function kstTime(when) {
@@ -73,17 +89,39 @@ async function saveDetections() {
   } finally { savingDetections = false; }
 }
 
+async function fetchStation() {
+  const response = await fetch(`https://chapi.sooplive.co.kr/api/${encodeURIComponent(streamerId)}/station`, {
+    headers: { 'User-Agent': client.options.userAgent },
+    signal: AbortSignal.timeout(7000),
+  });
+  if (!response.ok) throw new Error(`station HTTP ${response.status}`);
+  return response.json();
+}
+
+// Second opinion when player_live_api does not show a live broadcast.
+async function stationCheck() {
+  try { return stationBroadcast(await fetchStation()); }
+  catch (error) {
+    console.error('SOOP station check failed:', error.message);
+    return { known: false, bno: null };
+  }
+}
+
+async function endBroadcast() {
+  chat.stop();
+  await flush();
+  await flushDonations();
+  console.log(`broadcast ended: ${active.bno}`);
+  active = null;
+  offlineStreak = 0;
+}
+
 async function resolveSoopStart() {
   const target = active;
   if (!target || target.startedAt || resolvingStart || stopping) return;
   resolvingStart = true;
   try {
-    const response = await fetch(`https://chapi.sooplive.co.kr/api/${encodeURIComponent(streamerId)}/station`, {
-      headers: { 'User-Agent': client.options.userAgent },
-      signal: AbortSignal.timeout(7000),
-    });
-    if (!response.ok) throw new Error(`station HTTP ${response.status}`);
-    const station = await response.json();
+    const station = await fetchStation();
     const startedAt = soopStartForBroadcast(station, target.bno);
     if (!startedAt) {
       if (!target.startWarningLogged) {
@@ -231,22 +269,48 @@ async function poll() {
   if (polling || stopping) return;
   polling = true;
   try {
+    await login.ensure();
     const info = await client.live.detail(streamerId);
     if (stopping) return;
-    const bno = getBroadcast(info?.CHANNEL);
+    const status = liveStatus(info?.CHANNEL);
     const observedAt = new Date();
     const afterStartup = firstObservation;
     firstObservation = false;
-    if (!bno) {
-      if (active) {
-        chat.stop();
-        await flush();
-        await flushDonations();
-        console.log(`broadcast ended: ${active.bno}`);
-        active = null;
+    let bno = status.state === 'live' ? status.bno : null;
+    let station = null;
+    if (!bno && (active || status.state === 'restricted')) {
+      station = await stationCheck();
+      if (stopping) return;
+      if (station.bno) {
+        bno = station.bno;
+        if (status.state === 'restricted') {
+          login.invalidate();
+          if (!restrictedLogged.has(bno)) {
+            restrictedLogged.add(bno);
+            console.log(`live API hides broadcast ${bno} (RESULT ${status.result}); station API says live. `
+              + (login.enabled ? 'Using collector account login.' : 'Likely 19+: set SOOP_LOGIN_ID/SOOP_LOGIN_PASSWORD (adult-verified account) so the chat room can be joined.'));
+          }
+        }
       }
+    }
+    if (!bno) {
+      if (!active) return;
+      offlineStreak++;
+      const confirmed = station?.known === true;
+      const needed = confirmed ? OFFLINE_CONFIRMED_POLLS : OFFLINE_UNCONFIRMED_POLLS;
+      if (!confirmed && chat.isReceiving()) {
+        if (offlineStreak === 1) console.log(`live status unavailable for ${active.bno} (${status.state}, RESULT ${status.result ?? '-'}); chat still receiving, keeping broadcast`);
+        return;
+      }
+      if (offlineStreak < needed) {
+        console.log(`offline signal ${offlineStreak}/${needed} for ${active.bno} (${status.state}, station ${confirmed ? 'offline' : 'unknown'})`);
+        return;
+      }
+      await endBroadcast();
       return;
     }
+    if (offlineStreak && active?.bno === bno) console.log(`broadcast ${bno} still live; offline signals cleared`);
+    offlineStreak = 0;
     if (!active || active.bno !== bno) {
       chat.stop();
       if (active) {
@@ -276,7 +340,7 @@ const timers = [
     if (active && !chat.current && Date.now() >= chat.retryAt) void poll();
   }, 1000),
   setInterval(() => console.log('collector health:', JSON.stringify({
-    broadcast: active?.bno ?? null, connection: active ? chat.snapshot() : { state: 'offline' },
+    broadcast: active?.bno ?? null, login: login.snapshot(), offlineStreak, connection: active ? chat.snapshot() : { state: 'offline' },
     pendingChatBatches: outbox.length, pendingDonations: donationPending.length + donationOutbox.length,
     lastChatSaveAt, lastDonationSaveAt,
   })), 60000),
