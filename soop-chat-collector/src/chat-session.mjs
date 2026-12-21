@@ -3,10 +3,10 @@ import { Agent } from 'node:https';
 // A socket being OPEN only proves transport connectivity, not room membership.
 export class ChatSession {
   constructor({ client, events, streamerId, onChat, onDonation, onGap,
-    log = console.log, now = Date.now, joinTimeoutMs = 30_000,
+    getCookie = () => null, log = console.log, now = Date.now, joinTimeoutMs = 30_000,
     receiveTimeoutMs = 120_000, roomIdleTimeoutMs = 180_000 }) {
     Object.assign(this, { client, events, streamerId, onChat, onDonation, onGap,
-      log, now, joinTimeoutMs, receiveTimeoutMs, roomIdleTimeoutMs });
+      getCookie, log, now, joinTimeoutMs, receiveTimeoutMs, roomIdleTimeoutMs });
     this.current = null;
     this.failures = 0;
     this.retryAt = 0;
@@ -63,6 +63,14 @@ export class ChatSession {
     if (now - s.lastRoomEventAt >= this.roomIdleTimeoutMs) this.fail(s, 'no room events');
   }
 
+  // True while the joined room is still delivering packets. Used so a
+  // failed live-status poll alone never tears down a working connection.
+  isReceiving(withinMs = 60_000) {
+    const s = this.current;
+    return Boolean(s && s.joinedAt !== null && s.lastPacketAt !== null
+      && this.now() - s.lastPacketAt < withinMs);
+  }
+
   snapshot() {
     const s = this.current;
     if (!s) return { state: 'reconnecting', retryInMs: Math.max(0, this.retryAt - this.now()) };
@@ -77,6 +85,10 @@ export class ChatSession {
     this.check();
     if (this.current || this.now() < this.retryAt) return;
     const connection = this.client.chat({ streamerId: this.streamerId });
+    // A logged-in (adult-verified) cookie lets connect() read 19+ broadcasts
+    // and sends the AuthTicket in the CONNECT/JOIN packets.
+    const cookie = this.getCookie();
+    if (cookie) connection.cookie = cookie;
     const s = { connection, bno, startedAt: this.now(), joinedAt: null,
       lastPacketAt: null, lastRoomEventAt: null, replayRiskUntil: Infinity,
       packets: 0, chats: 0, donations: 0 };

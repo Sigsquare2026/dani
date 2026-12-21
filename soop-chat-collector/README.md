@@ -26,6 +26,22 @@
 
 검증: `npm test`는 소켓만 열린 상태, 입장 실패, 수신 정지, ping만 오는 연결, 정상 시청자 이벤트, 재접속 후 오래된 이벤트 차단과 후원 저장 재시도의 동일 요청 ID를 검사합니다. 테스트는 운영 DB에 접근하지 않습니다.
 
+## 방송 종료 판단과 19금 방송
+
+SOOP 라이브 조회(`player_live_api`)가 방송을 보여 주지 않아도 바로 종료로 처리하지 않습니다. 비로그인 조회는 19금(연령 제한) 방송을 "방송 없음"처럼 돌려주기 때문입니다.
+
+- 응답이 `RESULT 0`(방송 없음)이 아니면 제한 상태로 보고 방송국 API(`chapi.sooplive.co.kr/api/{아이디}/station`)로 다시 확인합니다. 방송국 API에 방송번호가 있으면 방송 중으로 처리합니다.
+- 방송국 API도 방송 없음이라고 하면 2회(약 30초) 연속일 때 종료합니다. 방송국 API를 확인하지 못하면 채팅 연결이 계속 수신 중인 동안 유지하고, 수신이 멈춘 뒤 8회(약 2분) 연속일 때 종료합니다.
+- 관련 로그: `live status unavailable ... chat still receiving`, `offline signal n/m`, `live API hides broadcast`.
+
+### 수집 전용 SOOP 계정 (선택)
+
+처음부터 19금으로 켠 방송이나 19금 중 수집기 재시작 때 채팅방에 들어가려면 **성인인증된 수집 전용 부계정**이 필요합니다. Railway 환경변수 `SOOP_LOGIN_ID`, `SOOP_LOGIN_PASSWORD`를 넣으면 라이브 조회와 채팅 접속에 그 계정 로그인을 씁니다. 두 값이 없으면 기존처럼 비로그인으로 동작합니다.
+
+- 스트리머 본계정은 쓰지 마세요. 비밀번호는 로그에 출력하지 않습니다.
+- 로그인 실패 시 10분 간격으로만 재시도합니다(계정 잠김 방지). 6시간마다, 또는 로그인했는데도 방송이 가려질 때(최대 10분에 1회) 다시 로그인합니다.
+- 해외 IP 로그인은 SOOP 추가 인증에 걸릴 수 있으므로 Railway 리전을 아시아(싱가포르)로 두는 것을 권장합니다. 1분마다 남는 `collector health`의 `login` 값(`logged-in`/`failed xN`/`off`)으로 상태를 확인하세요.
+
 ## 방송 감지 시각 기록
 
 운영 Readdy Backend에 `broadcast-detection-migration.sql`을 적용한 뒤 Railway 서비스에 `SOOP_RECORD_BROADCAST_TIMES=true`를 추가합니다. 새 BNO가 발견되면 `soop_chat_broadcasts.first_detected_at`에 감지 시각을 기록하고, SOOP 방송국 API의 `broad_no`가 같은 BNO일 때 제공되는 `station.broad_start`를 `soop_started_at`에 별도로 기록합니다. 두 시각은 Railway 로그에도 `YYYY-MM-DD HH:mm:ss KST`로 남깁니다. 시작 시각 조회 실패 시 방송 중 재시도하고, 기존 채팅 수집과 저장은 계속합니다.

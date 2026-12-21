@@ -8,6 +8,27 @@ export function getBroadcast(channel) {
   return bno;
 }
 
+// player_live_api: RESULT 1 = live with BNO, RESULT 0 = offline. Any other
+// RESULT (for example an age-restricted broadcast viewed without an adult
+// login) means "cannot see it", not "it ended", so it must be confirmed.
+export function liveStatus(channel) {
+  const bno = getBroadcast(channel);
+  if (bno) return { state: 'live', bno };
+  const result = Number(channel?.RESULT);
+  if (result === 0) return { state: 'offline', result };
+  return { state: 'restricted', result: Number.isFinite(result) ? result : null };
+}
+
+// Station API: `broad` is null when offline and holds broad_no while live.
+// Returns known=false when the response does not say either way.
+export function stationBroadcast(station) {
+  if (!station || typeof station !== 'object' || !('broad' in station)) return { known: false, bno: null };
+  if (station.broad === null || station.broad === false) return { known: true, bno: null };
+  const bno = String(station.broad?.broad_no ?? '').trim();
+  if (/^[1-9]\d*$/.test(bno)) return { known: true, bno };
+  return { known: false, bno: null };
+}
+
 export function normalizeDonationUserId(value) {
   return String(value ?? '').trim().replace(/\([1-9]\d*\)$/, '');
 }
