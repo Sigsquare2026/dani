@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { Counter, broadcastDate, donationRow, liveStatus, soopStartForBroadcast, stationBroadcast } from './collector.mjs';
 import { ChatSession } from './chat-session.mjs';
-import { SoopLogin } from './soop-login.mjs';
+import { SoopLogin, soopSignIn } from './soop-login.mjs';
 
 const streamerId = process.env.SOOP_STREAMER_ID?.trim();
 const apiUrl = process.env.SUPABASE_URL?.replace(/\/$/, '');
@@ -21,7 +21,7 @@ client.fetch = (url, options = {}) => fetch(url, {
   signal: options.signal ?? AbortSignal.timeout(10_000),
 });
 const login = new SoopLogin({
-  signIn: (id, password) => client.auth.signIn(id, password),
+  signIn: (id, password) => soopSignIn(client.fetch, id, password),
   userId: process.env.SOOP_LOGIN_ID, password: process.env.SOOP_LOGIN_PASSWORD,
 });
 // Every live-status lookup (our poll and soop-extension's connect()) uses the

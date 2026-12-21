@@ -1,3 +1,35 @@
+const COOKIE_NAMES = ['AbroadChk', 'AbroadVod', 'AuthTicket', 'BbsTicket', 'RDB', 'UserTicket',
+  '_au', '_au3rd', '_ausa', '_ausb', 'isBbs'];
+
+// Same request and cookie shape as soop-extension's auth.signIn, but a failed
+// login reports SOOP's RESULT code (never the password) so the cause can be
+// told apart: wrong password, extra verification, blocked login, etc.
+export async function soopSignIn(fetchFn, userId, password) {
+  const form = new FormData();
+  form.append('szWork', 'login');
+  form.append('szType', 'json');
+  form.append('szUid', userId);
+  form.append('szPassword', password);
+  const response = await fetchFn('https://login.sooplive.co.kr/app/LoginAction.php', { method: 'POST', body: form });
+  const text = await response.text();
+  let body = null;
+  try { body = JSON.parse(text); } catch { /* not JSON */ }
+  const header = response.headers.get('set-cookie') ?? '';
+  const cookie = {};
+  for (const name of COOKIE_NAMES) {
+    const match = header.match(new RegExp(`${name}=([^;]+)`));
+    if (match) cookie[name] = match[1];
+  }
+  if (!cookie.AuthTicket) {
+    const detail = body && typeof body === 'object'
+      ? `RESULT ${body.RESULT ?? '?'}; fields ${Object.keys(body).slice(0, 12).join(',')}`
+      : `non-JSON body (${text.length} bytes)`;
+    throw new Error(`HTTP ${response.status}, no AuthTicket, ${detail}`);
+  }
+  cookie.isBbs = Number(cookie.isBbs ?? 0);
+  return cookie;
+}
+
 // Optional SOOP login for a dedicated, adult-verified collector account.
 // Without it, player_live_api hides age-restricted (19+) broadcasts and the
 // chat room cannot be joined. Logins are rate limited so a wrong password or
