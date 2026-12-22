@@ -193,3 +193,32 @@ test('socket error retires current connection without accepting its later events
   assert.equal(f.session.current, null);
   assert.match(f.gaps[0][1], /socket error/);
 });
+
+test('join timeout reports whether the account ticket was used, and join success is reported', async () => {
+  let clock = 0;
+  const seen = [];
+  const client = { chat() {
+    const c = new EventEmitter();
+    c.liveDetail = { CHANNEL: { BNO: '123', CHATNO: '8202' } };
+    c.handleMessage = async () => {};
+    c.connect = async () => { c.ws = new EventEmitter(); c.ws.readyState = 1; c.ws.terminate = () => {}; };
+    c.stopPingInterval = () => {};
+    seen.push(['created', c.cookie ?? null]);
+    setImmediate(() => seen.push(['cookie', c.cookie?.AuthTicket ?? null]));
+    return Object.assign(c, { _created: true });
+  } };
+  let cookie = { AuthTicket: 'old' };
+  const session = new ChatSession({ client, events, streamerId: 'dani', now: () => clock, log: () => {},
+    onChat() {}, onDonation() {}, onGap() {}, getCookie: () => cookie,
+    onJoinTimeout: (bno, used) => { seen.push(['timeout', used]); cookie = null; },
+    onJoined: (bno, used) => seen.push(['joined', used]) });
+  await session.ensure('123');
+  clock += 30_000;
+  session.check();
+  clock += 1000;
+  await session.ensure('123');
+  session.current.connection.emit('RAW');
+  session.current.connection.emit('ENTER_CHAT_ROOM', { streamerId: 'dani' });
+  await new Promise(r => setImmediate(r));
+  assert.deepEqual(seen.filter(e => e[0] === 'timeout' || e[0] === 'joined'), [['timeout', true], ['joined', false]]);
+});

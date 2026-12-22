@@ -3,10 +3,10 @@ import { Agent } from 'node:https';
 // A socket being OPEN only proves transport connectivity, not room membership.
 export class ChatSession {
   constructor({ client, events, streamerId, onChat, onDonation, onGap,
-    getCookie = () => null, log = console.log, now = Date.now, joinTimeoutMs = 30_000,
+    getCookie = () => null, onJoinTimeout = () => {}, onJoined = () => {}, log = console.log, now = Date.now, joinTimeoutMs = 30_000,
     receiveTimeoutMs = 120_000, roomIdleTimeoutMs = 180_000 }) {
     Object.assign(this, { client, events, streamerId, onChat, onDonation, onGap,
-      getCookie, log, now, joinTimeoutMs, receiveTimeoutMs, roomIdleTimeoutMs });
+      getCookie, onJoinTimeout, onJoined, log, now, joinTimeoutMs, receiveTimeoutMs, roomIdleTimeoutMs });
     this.current = null;
     this.failures = 0;
     this.retryAt = 0;
@@ -54,7 +54,10 @@ export class ChatSession {
     const state = s.connection.ws?.readyState;
     if (state === 2 || state === 3) return this.fail(s, 'socket closed');
     if (s.joinedAt === null) {
-      if (now - s.startedAt >= this.joinTimeoutMs) this.fail(s, 'room join timeout');
+      if (now - s.startedAt >= this.joinTimeoutMs) {
+        this.onJoinTimeout(s.bno, s.usedCookie);
+        this.fail(s, `room join timeout${s.usedCookie ? ' (logged in)' : ' (guest)'}`);
+      }
       return;
     }
     if (state !== 1) return this.fail(s, 'joined socket unavailable');
@@ -91,7 +94,7 @@ export class ChatSession {
     if (cookie) connection.cookie = cookie;
     const s = { connection, bno, startedAt: this.now(), joinedAt: null,
       lastPacketAt: null, lastRoomEventAt: null, replayRiskUntil: Infinity,
-      packets: 0, chats: 0, donations: 0 };
+      packets: 0, chats: 0, donations: 0, usedCookie: Boolean(cookie) };
     this.current = s;
     connection.createAgent = () => new Agent({ rejectUnauthorized: true });
     // The dependency's async message handler otherwise produces an unhandled
@@ -118,7 +121,8 @@ export class ChatSession {
       s.joinedAt = this.now();
       s.lastPacketAt = s.lastRoomEventAt = s.joinedAt;
       s.replayRiskUntil = s.joinedAt + 30_000;
-      this.log(`chat room joined: ${bno}`);
+      this.log(`chat room joined: ${bno}${s.usedCookie ? ' (logged in)' : ' (guest)'}`);
+      this.onJoined(bno, s.usedCookie);
     });
     const roomEvent = () => {
       if (s.joinedAt === null) return false;
