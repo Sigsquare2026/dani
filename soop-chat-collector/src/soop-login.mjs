@@ -50,10 +50,13 @@ export class SoopLogin {
 
   get enabled() { return Boolean(this.userId && this.password); }
 
-  async ensure() {
+  // keep: a chat room is joined with the current ticket. A routine refresh
+  // then waits, because a new login can end the joined session (seen on
+  // 2026-12-21: disconnects began minutes after the 6-hour re-login).
+  async ensure({ keep = false } = {}) {
     if (!this.enabled) return null;
     const now = this.now();
-    if (this.cookie && !this.stale && now - this.loggedInAt < this.maxAgeMs) return this.cookie;
+    if (this.cookie && !this.stale && (keep || now - this.loggedInAt < this.maxAgeMs)) return this.cookie;
     if (now < this.nextAttemptAt) return this.cookie;
     this.pending ??= this.login().finally(() => { this.pending = null; });
     return this.pending;
@@ -83,6 +86,17 @@ export class SoopLogin {
     if (!this.enabled || !this.cookie) return;
     if (this.now() - this.loggedInAt < this.retryMs) return;
     this.stale = true;
+  }
+
+  // The chat server ignored a JOIN sent with this cookie: the ticket is
+  // likely dead (for example the account signed in elsewhere). Log in again
+  // soon, but never more than once per minIntervalMs, and never inside the
+  // back-off that follows a failed login.
+  forceRefresh(minIntervalMs = 2 * 60_000) {
+    if (!this.enabled || !this.cookie) return false;
+    if (this.now() - this.loggedInAt < minIntervalMs) return false;
+    this.stale = true;
+    return true;
   }
 
   snapshot() {

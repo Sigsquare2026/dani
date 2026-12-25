@@ -26,8 +26,14 @@ const login = new SoopLogin({
 });
 // Every live-status lookup (our poll and soop-extension's connect()) uses the
 // collector account's cookie when one is configured.
+// After repeated join failures with the account, one attempt is made as a
+// guest: a non-19+ room accepts a logged-out JOIN even when the account's
+// ticket is broken.
+let guestAttempt = false;
+let joinFailures = 0;
+const chatCookie = () => (guestAttempt ? null : login.cookie);
 const rawLiveDetail = client.live.detail.bind(client.live);
-client.live.detail = (id, cookie = login.cookie, ...rest) => rawLiveDetail(id, cookie, ...rest);
+client.live.detail = (id, cookie = chatCookie(), ...rest) => rawLiveDetail(id, cookie, ...rest);
 // Polls in a row that did not show the active broadcast. A single bad answer
 // (19+ switch, API hiccup) must not end a broadcast whose chat is still alive.
 let offlineStreak = 0;
@@ -58,7 +64,19 @@ const chat = new ChatSession({ client, events: SoopChatEvent, streamerId,
   onChat: (event, bno) => { if (active?.bno === bno) counter.add(event, bno); },
   onDonation: receiveDonation,
   onGap: queueDonationGap,
-  getCookie: () => login.cookie,
+  getCookie: chatCookie,
+  onJoinTimeout: (bno, usedCookie) => {
+    joinFailures++;
+    if (!login.enabled) return;
+    if (usedCookie) {
+      // Fresh ticket first; if a fresh ticket also fails, try once as guest.
+      if (login.forceRefresh()) console.log(`room join timed out with account ticket for ${bno}; logging in again`);
+      else if (joinFailures >= 2) guestAttempt = true;
+    } else {
+      guestAttempt = false;
+    }
+  },
+  onJoined: () => { joinFailures = 0; guestAttempt = false; },
 });
 
 function kstTime(when) {
@@ -269,7 +287,7 @@ async function poll() {
   if (polling || stopping) return;
   polling = true;
   try {
-    await login.ensure();
+    await login.ensure({ keep: chat.isReceiving() && !guestAttempt });
     const info = await client.live.detail(streamerId);
     if (stopping) return;
     const status = liveStatus(info?.CHANNEL);

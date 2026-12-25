@@ -47,3 +47,17 @@ test('soopSignIn returns the cookie shape and reports RESULT on failure without 
   const bad = async () => Response.json({ RESULT: -3, MSG: 'x' });
   await assert.rejects(soopSignIn(bad, 'bot', 'secret-pw'), err => /RESULT -3/.test(err.message) && !err.message.includes('secret-pw'));
 });
+
+test('forceRefresh re-logs in after a failed join, throttled; routine refresh waits while joined', async () => {
+  let clock = 0, calls = 0;
+  const login = new SoopLogin({ userId: 'bot', password: 'pw', now: () => clock, log: () => {},
+    maxAgeMs: 6 * 3600_000, signIn: async () => { calls++; return { AuthTicket: `t${calls}` }; } });
+  await login.ensure();
+  assert.equal(login.forceRefresh(), false, 'too soon after login');
+  clock += 2 * 60_000;
+  assert.equal(login.forceRefresh(), true);
+  assert.equal((await login.ensure()).AuthTicket, 't2');
+  clock += 7 * 3600_000;
+  assert.equal((await login.ensure({ keep: true })).AuthTicket, 't2', 'no routine re-login while joined');
+  assert.equal((await login.ensure()).AuthTicket, 't3');
+});
